@@ -58,6 +58,7 @@ on:
       - 'main'
     paths:
       - 'render-job.json'
+      - 'package.json'
       - 'projects/**'
       - '.github/workflows/render-video.yml'
 
