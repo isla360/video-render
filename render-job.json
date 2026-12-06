@@ -1,0 +1,11 @@
+{
+  "engine": "hyperframes",
+  "project": "projects/demo-hyperframes",
+  "entry": "index.html",
+  "composition": "Main",
+  "output_name": "demo-hyperframes",
+  "fps": 30,
+  "quality": "high",
+  "ffmpeg_script": "render.sh",
+  "publish_release": true
+}

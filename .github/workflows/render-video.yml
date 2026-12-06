@@ -1,0 +1,277 @@
+name: Render Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: 'Render engine (auto reads render-job.json)'
+        required: false
+        type: choice
+        default: 'auto'
+        options:
+          - auto
+          - hyperframes
+          - remotion
+          - ffmpeg
+      project:
+        description: 'Project folder (overrides render-job.json)'
+        required: false
+        type: string
+        default: ''
+      entry:
+        description: 'Entry file (index.html or src/index.ts)'
+        required: false
+        type: string
+        default: ''
+      composition:
+        description: 'Remotion composition ID'
+        required: false
+        type: string
+        default: ''
+      output_name:
+        description: 'Output filename without .mp4'
+        required: false
+        type: string
+        default: ''
+      fps:
+        description: 'Frames per second (HyperFrames)'
+        required: false
+        type: string
+        default: ''
+      quality:
+        description: 'Quality preset (HyperFrames)'
+        required: false
+        type: choice
+        default: ''
+        options:
+          - ''
+          - draft
+          - standard
+          - high
+      publish_release:
+        description: 'Publish rendered MP4 as a GitHub Release asset'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches:
+      - 'main'
+    paths:
+      - 'render-job.json'
+      - 'projects/**'
+      - '.github/workflows/render-video.yml'
+
+permissions:
+  contents: write
+
+env:
+  HYPERFRAMES_NO_TELEMETRY: "1"
+  DO_NOT_TRACK: "1"
+  REMOTION_DISABLE_TELEMETRY: "1"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve render job config
+        id: cfg
+        env:
+          INPUT_ENGINE: ${{ inputs.engine }}
+          INPUT_PROJECT: ${{ inputs.project }}
+          INPUT_ENTRY: ${{ inputs.entry }}
+          INPUT_COMPOSITION: ${{ inputs.composition }}
+          INPUT_OUTPUT_NAME: ${{ inputs.output_name }}
+          INPUT_FPS: ${{ inputs.fps }}
+          INPUT_QUALITY: ${{ inputs.quality }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          cfg_path = pathlib.Path("render-job.json")
+          cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+
+          def pick(env_key, cfg_key, default=""):
+              val = os.environ.get(env_key, "").strip()
+              if val:
+                  return val
+              v = cfg.get(cfg_key, default)
+              return str(v).strip() if v is not None else str(default)
+
+          in_engine = os.environ.get("INPUT_ENGINE", "").strip()
+          engine = cfg.get("engine", "hyperframes") if in_engine in ("", "auto") else in_engine
+          if engine not in ("hyperframes", "remotion", "ffmpeg"):
+              raise SystemExit(f"Unsupported engine: {engine}")
+
+          project = pick("INPUT_PROJECT", "project", "projects/demo-hyperframes")
+          if ".." in pathlib.PurePosixPath(project).parts:
+              raise SystemExit(f"Invalid project path: {project}")
+
+          default_entry = "src/index.ts" if engine == "remotion" else "index.html"
+          entry = pick("INPUT_ENTRY", "entry", default_entry)
+          composition = pick("INPUT_COMPOSITION", "composition", "Main")
+
+          raw_out = pick("INPUT_OUTPUT_NAME", "output_name", "output")
+          output_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_out).strip("-_") or "output"
+
+          fps = pick("INPUT_FPS", "fps", "30")
+          quality = pick("INPUT_QUALITY", "quality", "high")
+          if quality not in ("draft", "standard", "high"):
+              quality = "high"
+
+          ffmpeg_script = str(cfg.get("ffmpeg_script", "render.sh")).strip() or "render.sh"
+
+          if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+              pub_raw = os.environ.get("INPUT_PUBLISH_RELEASE", "true").strip().lower()
+              publish_release = "true" if pub_raw == "true" else "false"
+          else:
+              publish_release = "true" if bool(cfg.get("publish_release", True)) else "false"
+
+          run_num = os.environ.get("RUN_NUMBER", "1").strip()
+          tag = f"render-{output_name}-r{run_num}"
+
+          out_file = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          lines = [
+              f"engine={engine}",
+              f"project={project}",
+              f"entry={entry}",
+              f"composition={composition}",
+              f"output_name={output_name}",
+              f"fps={fps}",
+              f"quality={quality}",
+              f"ffmpeg_script={ffmpeg_script}",
+              f"publish_release={publish_release}",
+              f"tag={tag}",
+          ]
+          with out_file.open("a", encoding="utf-8") as f:
+              for line in lines:
+                  print(line)
+                  f.write(line + "\n")
+          PY
+
+      - name: Install FFmpeg and Arabic/Emoji fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            unzip \
+            fonts-noto-core \
+            fonts-noto-color-emoji
+          fc-cache -f
+
+      - name: Setup pnpm
+        if: steps.cfg.outputs.engine != 'ffmpeg'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        if: steps.cfg.outputs.engine != 'ffmpeg'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache pnpm store
+        if: steps.cfg.outputs.engine != 'ffmpeg'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-${{ runner.os }}-${{ steps.cfg.outputs.engine }}-${{ hashFiles('package.json', 'projects/**/package.json') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-${{ steps.cfg.outputs.engine }}-
+            pnpm-${{ runner.os }}-
+
+      - name: Render with HyperFrames
+        if: steps.cfg.outputs.engine == 'hyperframes'
+        env:
+          PROJECT: ${{ steps.cfg.outputs.project }}
+          ENTRY: ${{ steps.cfg.outputs.entry }}
+          OUTPUT_NAME: ${{ steps.cfg.outputs.output_name }}
+          FPS: ${{ steps.cfg.outputs.fps }}
+          QUALITY: ${{ steps.cfg.outputs.quality }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          OUT_FILE="$GITHUB_WORKSPACE/out/${OUTPUT_NAME}.mp4"
+          pnpm install --no-frozen-lockfile
+          cd "$PROJECT"
+          "$GITHUB_WORKSPACE/node_modules/.bin/hyperframes" render \
+            -c "$ENTRY" \
+            --output "$OUT_FILE" \
+            --fps "$FPS" \
+            --quality "$QUALITY" \
+            --no-browser-gpu
+
+      - name: Render with Remotion
+        if: steps.cfg.outputs.engine == 'remotion'
+        env:
+          PROJECT: ${{ steps.cfg.outputs.project }}
+          ENTRY: ${{ steps.cfg.outputs.entry }}
+          COMPOSITION: ${{ steps.cfg.outputs.composition }}
+          OUTPUT_NAME: ${{ steps.cfg.outputs.output_name }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          OUT_FILE="$GITHUB_WORKSPACE/out/${OUTPUT_NAME}.mp4"
+          cd "$PROJECT"
+          pnpm install --no-frozen-lockfile
+          ./node_modules/.bin/remotion browser ensure
+          ./node_modules/.bin/remotion render "$ENTRY" "$COMPOSITION" "$OUT_FILE" --codec=h264
+
+      - name: Render with FFmpeg
+        if: steps.cfg.outputs.engine == 'ffmpeg'
+        env:
+          PROJECT: ${{ steps.cfg.outputs.project }}
+          FFMPEG_SCRIPT: ${{ steps.cfg.outputs.ffmpeg_script }}
+          OUTPUT_NAME: ${{ steps.cfg.outputs.output_name }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          OUT_FILE="$GITHUB_WORKSPACE/out/${OUTPUT_NAME}.mp4"
+          cd "$PROJECT"
+          bash "$FFMPEG_SCRIPT" "$OUT_FILE"
+
+      - name: Verify rendered MP4
+        env:
+          OUTPUT_NAME: ${{ steps.cfg.outputs.output_name }}
+        run: |
+          OUT_FILE="$GITHUB_WORKSPACE/out/${OUTPUT_NAME}.mp4"
+          if [ ! -f "$OUT_FILE" ]; then
+            echo "Error: Output file not found: $OUT_FILE"
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$OUT_FILE")
+          if [ "$SIZE" -lt 1024 ]; then
+            echo "Error: Output file too small (${SIZE} bytes)"
+            exit 1
+          fi
+          ls -lh "$OUT_FILE"
+          ffprobe -v error \
+            -show_entries format=duration,size:stream=codec_name,width,height,r_frame_rate \
+            -of default=noprint_wrappers=1 \
+            "$OUT_FILE"
+
+      - name: Upload MP4 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.cfg.outputs.output_name }}-r${{ github.run_number }}
+          path: out/*.mp4
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.cfg.outputs.publish_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.cfg.outputs.tag }}
+          ENGINE: ${{ steps.cfg.outputs.engine }}
+          PROJECT: ${{ steps.cfg.outputs.project }}
+          OUTPUT_NAME: ${{ steps.cfg.outputs.output_name }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          OUT_FILE="$GITHUB_WORKSPACE/out/${OUTPUT_NAME}.mp4"
+          gh release create "$TAG" "$OUT_FILE" \
+            --title "${OUTPUT_NAME} (Run #${RUN_NUM})" \
+            --notes "Rendered with \`${ENGINE}\` from \`${PROJECT}\` on GitHub Actions."
